@@ -1,10 +1,14 @@
 package com.example.myapplication.smarthelmet
 
+import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -12,102 +16,128 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 /**
- * [추가] 서버의 응답을 담을 데이터 클래스.
- * @param success 통신 성공 여부.
- * @param detailMessage 서버가 보낸 상세 메시지 (예: "잠금이 해제되었습니다").
+ * 서버의 명령 응답을 담는 데이터 클래스.
+ * @param success 통신/처리 성공 여부
+ * @param detailMessage 서버가 보낸 상세 메시지(detail) 또는 실패 사유
  */
 data class CommandResult(val success: Boolean, val detailMessage: String?)
 
 /**
- * Wi-Fi를 통해 라즈베리파이와 통신하는 클라이언트 클래스.
- * 명령어 전송 및 센서 데이터 수신을 담당합니다.
+ * Wi-Fi로 라즈베리파이(Flask)와 통신하는 클라이언트.
+ * - 명령 전송: POST /api/command {"command":"UNLOCK"}
+ * - 센서 조회: GET  /api/sensor_data  -> {"magnet":"LOCKED"|"UNLOCKED", ...}
  *
- * @param piIpAddress 라즈베리파이의 IP 주소.
+ * 호스트/포트는 PiEndpoint에 저장된 값을 사용해 "단일 원천"으로 관리합니다.
  */
 class WifiCommandClient(
-    private val piIpAddress: String = "192.168.4.1" // Pi가 AP 모드일 때의 기본 IP 주소
+    private val context: Context,
+    client: OkHttpClient? = null
 ) {
 
     companion object {
         private const val TAG = "WifiCommandClient"
-        private const val COMMAND_URL_TEMPLATE = "http://%s:5000/api/command"
-        private const val SENSOR_DATA_URL_TEMPLATE = "http://%s:5000/api/sensor_data"
         private const val JSON_KEY_COMMAND = "command"
         private const val JSON_KEY_MAGNET = "magnet"
+        private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }
 
-    private val client = OkHttpClient()
-    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val http: OkHttpClient = client ?: OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    /** http://<host>:<port>/api/command */
+    private fun commandUrl(): String =
+        PiEndpoint.httpUrl(context, "/api/command")
+
+    /** http://<host>:<port>/api/sensor_data */
+    private fun sensorUrl(): String =
+        PiEndpoint.httpUrl(context, "/api/sensor_data")
 
     /**
-     * [수정] 라즈베리파이로 명령을 전송하고, 성공 여부와 상세 메시지를 포함한 CommandResult를 반환합니다.
-     * @param command 전송할 명령어 문자열.
-     * @return 서버의 응답을 담은 CommandResult 객체.
+     * 라즈베리파이로 명령을 전송하고 결과를 반환.
+     * - 명령 문자열은 서버 쪽 관례에 맞게 대문자로 정규화
+     * - 응답 JSON에서 "detail" 또는 "message"를 우선 추출
      */
     suspend fun sendCommand(command: String): CommandResult = withContext(Dispatchers.IO) {
+        val normalized = command.trim().uppercase()
         try {
-            val jsonObject = JSONObject().apply {
-                put(JSON_KEY_COMMAND, command)
-            }
-            val requestBody = jsonObject.toString().toRequestBody(jsonMediaType)
-            val request = Request.Builder()
-                .url(String.format(COMMAND_URL_TEMPLATE, piIpAddress))
-                .post(requestBody)
+            val body = JSONObject().apply { put(JSON_KEY_COMMAND, normalized) }
+                .toString()
+                .toRequestBody(JSON_MEDIA)
+
+            val req = Request.Builder()
+                .url(commandUrl())
+                .post(body)
                 .build()
 
-            client.newCall(request).execute().use { response ->
-                val responseBody = response.body?.string()
-                // 서버가 보낸 JSON에서 "detail" 메시지를 파싱합니다.
-                val detail = responseBody?.let { JSONObject(it).optString("detail") }
-                return@withContext CommandResult(response.isSuccessful, detail)
+            http.newCall(req).execute().use { res ->
+                val text = res.body?.string().orEmpty()
+                val detail = runCatching {
+                    val j = JSONObject(text)
+                    // Flask 예시: {"status":"success","command":"UNLOCK","detail":"..."}
+                    j.optString("detail")
+                        .ifEmpty { j.optString("message") }
+                        .ifEmpty { text }
+                }.getOrDefault(if (text.isBlank()) null else text)
+
+                return@withContext CommandResult(res.isSuccessful, detail)
             }
         } catch (e: IOException) {
-            Log.e(TAG, "Failed to send command '$command'", e)
+            Log.e(TAG, "Failed to send command '$normalized'", e)
             return@withContext CommandResult(false, e.message)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Unexpected error on command '$normalized'", t)
+            return@withContext CommandResult(false, t.message)
         }
     }
 
     /**
-     * 센서 데이터를 1초마다 주기적으로 폴링(polling)하는 Flow를 생성합니다.
+     * 1초 주기로 /api/sensor_data를 폴링하여 magnet 상태 문자열을 방출.
+     * - Flow 취소 시 자동 종료
+     * - 실패 시 로그만 남기고 다음 주기에 재시도
      */
     val sensorFlow: Flow<String> = flow {
-        while (true) {
-            val sensorData = getSensorData()
-            if (sensorData != null) {
-                emit(sensorData)
-            }
-            kotlinx.coroutines.delay(1000) // 1초마다 센서 데이터 요청
+        while (currentCoroutineContext().isActive) {
+            val s = getSensorData()
+            if (s != null) emit(s)
+            delay(1000)
         }
     }.catch { e ->
         Log.e(TAG, "Error in sensorFlow", e)
     }
 
     /**
-     * 라즈베리파이로부터 센서 데이터를 가져옵니다.
+     * /api/sensor_data에서 "magnet" 값을 파싱해 반환(실패 시 null).
      */
     private suspend fun getSensorData(): String? = withContext(Dispatchers.IO) {
         try {
-            val request = Request.Builder()
-                .url(String.format(SENSOR_DATA_URL_TEMPLATE, piIpAddress))
+            val req = Request.Builder()
+                .url(sensorUrl())
                 .get()
                 .build()
 
-            client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val jsonResponse = response.body?.string()
-                    return@withContext jsonResponse?.let {
-                        JSONObject(it).optString(JSON_KEY_MAGNET, "UNKNOWN")
-                    }
+            http.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) {
+                    Log.w(TAG, "getSensorData failed code=${res.code}")
+                    return@withContext null
                 }
-                Log.w(TAG, "getSensorData failed with code: ${response.code}")
-                return@withContext null
+                val text = res.body?.string().orEmpty()
+                if (text.isBlank()) return@withContext null
+                return@withContext runCatching {
+                    JSONObject(text).optString(JSON_KEY_MAGNET, "UNKNOWN")
+                }.getOrDefault("UNKNOWN")
             }
         } catch (e: IOException) {
             Log.e(TAG, "Failed to get sensor data", e)
             return@withContext null
+        } catch (t: Throwable) {
+            Log.e(TAG, "Unexpected error in getSensorData", t)
+            return@withContext null
         }
     }
 }
-

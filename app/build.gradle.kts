@@ -66,6 +66,8 @@ dependencies {
     // ✅ MJPEG 인앱 뷰용(우리 샘플이 AppCompatActivity + ViewBinding 기반)
     implementation("androidx.appcompat:appcompat:1.7.0") // ⬅️ 추가
 
+    implementation("androidx.preference:preference-ktx:1.2.1")
+
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
